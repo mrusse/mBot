@@ -410,7 +410,8 @@ function configuredRepostBots() {
     }
 }
 
-module.exports = function setupLeaderboard(client, log) {
+// extraCommands: other modules' slash commands, registered together with these since registering replaces the whole list
+module.exports = function setupLeaderboard(client, log, extraCommands = []) {
     let config = {
         mtime: 0, listed: [], allServerEmojis: false, repostBots: [], usernameMap: new Map(), repostSetup: '[]', voteEmojis: null,
         featured: [], timezone: null, lastError: null
@@ -855,7 +856,7 @@ module.exports = function setupLeaderboard(client, log) {
 
     client.once(Events.ClientReady, async () => {
         try {
-            await client.application.commands.set(commands.map(c => c.toJSON()));
+            await client.application.commands.set([...commands, ...extraCommands].map(c => c.toJSON()));
             log.info('Leaderboard slash commands registered');
         } catch (err) {
             log.error(`Failed to register slash commands: ${err.message}`);

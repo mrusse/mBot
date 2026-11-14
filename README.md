@@ -5,6 +5,7 @@ A Discord bot for fun music stuff (and a bit more) in your server:
 - **Shared playlist**: when someone runs `.np` or `.fm`, mBot grabs the song [.fmbot](https://fmbot.xyz/) reports and adds it to a Spotify playlist.
 - **Reaction leaderboards**: `/leaderboard` ranks who has received or given the most of any emoji you choose to track, and `/emoji` breaks down how one emoji is used.
 - **Vote stats**: `/votegraph`, `/emojigraph` and `/votes` chart and rank upvotes, downvotes and emoji use over time.
+- **RED Top 10**: `/top10` shows the Top 10 lists from the RED private tracker (optional).
 - **On this day**: `/featured` shows the most upvoted message from a year ago today, and the bot can post it in a channel every day.
 
 ## Discord Bot Setup
@@ -42,6 +43,7 @@ SPOTIFY_PLAYLIST_ID=   # The ID from your Spotify playlist URL
 SPOTIFY_REDIRECT_URI=  # The redirect URI you registered in the Spotify app
 ADDED_REACT=           # Emoji to react with when a song is added (default: ➕)
 DUPLICATE_REACT=       # Emoji to react with when a song is already in the playlist (default: ♻️)
+RED_API_KEY=           # Optional: a RED API key for /top10 (see RED Top 10 below)
 ```
 
 The playlist ID is the string after `/playlist/` in a Spotify playlist URL:
@@ -227,6 +229,14 @@ On first start the bot builds the database in two phases. Progress is logged eve
 2. **Who-reacted lookup**: for tracked emojis, asks Discord who reacted to each message. This fills in given counts and makes received counts exact. It is rate limited by Discord, so on a large server it can take many hours; the log shows an estimated time left.
 
 After that, reactions are tracked live and nothing is rescanned. Adding an emoji to the config only runs phase 2 for that emoji, since every emoji's counts are already stored. Channels that are created later, or that the bot gains access to later, are scanned automatically. On startup the bot logs its server permissions and any channels whose history it can't read.
+
+## RED Top 10
+
+`/top10 [category]` shows one of RED's Top 10 lists: **most active uploaded in the past day** (default), **past week** or **of all time**, **most snatched**, **most data transferred** or **best seeded**. Each album is shown with its cover, edition and seeding, leeching and snatched counts, 5 at a time. Albums link to their Last.fm pages, since most people aren't on RED; the **RED links** button switches them to RED's pages and back. Anyone can use the buttons for about 14 minutes. The past month and past year lists on RED's Top 10 page aren't available through its API.
+
+Covers are the ones on RED. Its image host needs a login, so the bot gets short-lived image credentials from the API, downloads each cover itself and attaches it to the reply (scaled down to 1000 px if bigger), so clicking a cover shows it full size; the credentials are never posted. Covers are kept while the bot runs, so each is only downloaded once.
+
+To turn it on, create an API key in your RED settings with only the **Torrents** scope ticked, and add it to `.env` as `RED_API_KEY`. Without it, `/top10` isn't registered. The lists are fetched at most every 30 minutes (RED only updates them every few hours), so the bot stays well under RED's API rate limit. Nothing posted contains download links or keys.
 
 ## Running
 
