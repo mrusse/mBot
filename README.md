@@ -198,6 +198,8 @@ Only messages with at least one reaction are stored, so there is no count of eve
 - `date`: an exact day instead, like `2024-03-15`
 - `channel`: only feature a message from this channel (default: all channels)
 
+The reply and the daily post have **◀ older** and **newer ▶** buttons that step through the same choices, from 1 week up to 10 years ago, counted from the day the message was first posted, and a **↩️** button that goes back to where it started. Anyone can press them, and the message changes for everyone. On the daily post the buttons stay for good. On a `/featured` reply, like `/topmessages`, after about 15 minutes the reply goes back to the step it was first shown on and the buttons are removed. A reply for an exact `date` has no buttons.
+
 Upvotes are counted the same as on `/leaderboard`, and reposts from `repostBots` are credited to the original poster. Message text isn't stored, so it's fetched from Discord when shown; if the top message was deleted, the next one is used.
 
 A message is only featured if everyone who can see the channel it's shown in can also see the channel it came from, so messages from private channels don't leak into public ones. This needs the member list, which is loaded when `repostBots` is set up; without it, messages are only featured from channels the `@everyone` role can see.

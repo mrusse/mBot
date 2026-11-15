@@ -7,13 +7,19 @@ const {
     ButtonBuilder,
     ButtonStyle,
     ChannelType,
+    ContainerBuilder,
     EmbedBuilder,
     Events,
     InteractionContextType,
+    MediaGalleryBuilder,
+    MediaGalleryItemBuilder,
     MessageFlags,
     PermissionFlagsBits,
     Routes,
-    SlashCommandBuilder
+    SectionBuilder,
+    SlashCommandBuilder,
+    TextDisplayBuilder,
+    ThumbnailBuilder
 } = require('discord.js');
 const {
     openDatabase, hasMedia, createdAt, usageInBackground, profileInBackground,
@@ -1698,7 +1704,8 @@ module.exports = function setupLeaderboard(client, log, extraCommands = []) {
         return (up && (tracked.find(e => e.key === up.key) ?? up)) ?? tracked.find(e => e.key === 'upvote') ?? null;
     }
 
-    // The top message of a calendar day that the people in `postedIn` can all see, as a reply, or null if there is none
+    // The top message of a calendar day that the people in `postedIn` can all see, as a card (a Components V2
+    // container, so buttons can go inside it), or null if there is none.
     // `from` limits it to one channel's messages, or null for all
     async function featuredReply(guild, emoji, day, heading, postedIn, from = null) {
         const timezone = loadConfig().timezone;
@@ -1720,27 +1727,114 @@ module.exports = function setupLeaderboard(client, log, extraCommands = []) {
             // Reposts are credited to the original poster, the same as the leaderboard
             const member = guild.members.cache.get(row.author_id) ?? await guild.members.fetch(row.author_id).catch(() => null);
             const author = member ?? (message.author.id === row.author_id ? message.author : null);
-            const embed = new EmbedBuilder()
-                .setTitle(`⭐ ${heading}`)
-                .setURL(message.url)
-                .setAuthor({ name: member?.displayName ?? author?.globalName ?? author?.username ?? 'Someone',
-                    iconURL: author?.displayAvatarURL({ size: 64 }) })
-                .setTimestamp(message.createdTimestamp);
+            const name = member?.displayName ?? author?.globalName ?? author?.username ?? 'Someone';
+            const card = new ContainerBuilder();
 
+            // Who posted it and the heading, with their avatar on the right
+            const top = new TextDisplayBuilder().setContent(`**${name}**\n### [⭐ ${heading}](${message.url})`);
+            const avatar = author?.displayAvatarURL({ size: 128 });
+            if (avatar) {
+                card.addSectionComponents(new SectionBuilder().addTextDisplayComponents(top)
+                    .setThumbnailAccessory(new ThumbnailBuilder().setURL(avatar)));
+            } else {
+                card.addTextDisplayComponents(top);
+            }
+
+            // A card's text is limited to 4000 characters in all, so long messages are cut shorter than that
             const images = [...message.attachments.values()].filter(a => a.contentType?.startsWith('image/'));
             const otherFiles = [...message.attachments.values()].filter(a => !images.includes(a));
-            const image = images[0]?.url ?? message.embeds.map(e => e.image?.url ?? e.thumbnail?.url).find(Boolean)
-                ?? message.stickers.first()?.url;
-            if (image) embed.setImage(image);
-
             const summary = `${emoji.display} **${row.total}** · <@${row.author_id}> · <#${row.channel_id}> · [Jump to message](${message.url})`;
             const files = otherFiles.map(a => `📎 [${a.name}](${a.url})`).join('\n');
-            const content = message.content.length > 3500 ? message.content.slice(0, 3500) + '…' : message.content;
-            embed.setDescription([content, files, summary].filter(Boolean).join('\n\n'));
-            // Mentions in embeds don't notify anyway, but make sure it can never ping
-            return { embeds: [embed], allowedMentions: { parse: [] } };
+            const content = message.content.length > 3000 ? message.content.slice(0, 3000) + '…' : message.content;
+            card.addTextDisplayComponents(new TextDisplayBuilder().setContent([content, files, summary].filter(Boolean).join('\n\n')));
+
+            const image = images[0]?.url ?? message.embeds.map(e => e.image?.url ?? e.thumbnail?.url).find(Boolean)
+                ?? message.stickers.first()?.url;
+            if (image) card.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(image)));
+
+            // Shown in each viewer's own timezone and format
+            card.addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# <t:${Math.floor(message.createdTimestamp / 1000)}:f>`));
+            return card;
         }
         return null;
+    }
+
+    // A card as a whole message. Mentions in it never ping.
+    const cardMessage = (card) => ({ flags: MessageFlags.IsComponentsV2, components: [card], allowedMentions: { parse: [] } });
+
+    // Buttons that step through FEATURED_AGO, counted back from `base` (the day the message was first shown).
+    // `start` is the step it was first shown on, which it goes back to when the buttons end. Everything is in
+    // the button IDs, so a press after a restart still works. emojiKey is '' for the default upvote emoji.
+    function featuredButtons(base, index, start, emojiKey, from) {
+        if (index < 0) return [];
+        const id = (i) => ['featured', dayKey(base), i, start, from?.id ?? '', emojiKey].join(':');
+        const older = FEATURED_AGO[index + 1];
+        const newer = FEATURED_AGO[index - 1];
+        return [new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(id(index + 1)).setLabel(older ? `◀ ${older} ago` : '◀ Older')
+                .setStyle(ButtonStyle.Secondary).setDisabled(!older),
+            // Back to the step it was first shown on. Its own ID, since button IDs in a message must differ.
+            new ButtonBuilder().setCustomId(id('reset')).setEmoji('↩️')
+                .setStyle(ButtonStyle.Secondary).setDisabled(index === start),
+            new ButtonBuilder().setCustomId(id(index - 1)).setLabel(newer ? `${newer} ago ▶` : 'Newer ▶')
+                .setStyle(ButtonStyle.Secondary).setDisabled(!newer))];
+    }
+
+    // The featured message from `ago` before `base`, with the buttons unless `ended`. found is false when
+    // nothing got the emoji. `start` is the FEATURED_AGO step it was first shown on (default: this one).
+    async function featuredMessage(guild, emoji, emojiKey, base, ago, from, postedIn, { start, ended = false } = {}) {
+        const index = FEATURED_AGO.indexOf(ago.label);
+        const day = dateBefore(base, ago);
+        const today = dayKey(zonedParts(Date.now(), loadConfig().timezone));
+        const heading = `${ago.label} ago${dayKey(base) === today ? ' today' : ''} · ${dayLabel(day)}`
+            + (from ? ` · #${from.name}` : '');
+        const card = await featuredReply(guild, emoji, day, heading, postedIn, from);
+        const shown = card ?? new ContainerBuilder().addTextDisplayComponents(new TextDisplayBuilder()
+            .setContent(`Nothing got a ${emoji.display} on ${dayLabel(day)}${from ? ` in <#${from.id}>` : ''}.`));
+        const buttons = ended ? [] : featuredButtons(base, index, start ?? index, emojiKey, from);
+        // The buttons go inside the card
+        if (buttons.length) shown.addActionRowComponents(...buttons);
+        return { found: Boolean(card), day, hasButtons: buttons.length > 0, payload: cardMessage(shown) };
+    }
+
+    // Like /topmessages, a /featured reply's buttons last about 15 minutes (the limit for editing a slash command
+    // reply), then it goes back to the step it was first shown on and the buttons are removed. `edit` changes it.
+    function endFeaturedButtons(edit, ...args) {
+        setTimeout(async () => {
+            try {
+                const { payload } = await featuredMessage(...args, { ended: true });
+                await edit(payload);
+            } catch (err) {
+                log.warn(`Featured: couldn't remove the buttons: ${err.message}`);
+            }
+        }, PAGE_BUTTONS_MS).unref();
+    }
+
+    async function pressFeatured(interaction) {
+        const [, baseText, indexText, startText, fromId, ...emojiParts] = interaction.customId.split(':');
+        const { guild } = interaction;
+        const base = parseDay(baseText);
+        const start = Number(startText);
+        const index = indexText === 'reset' ? start : Number(indexText);
+        const emojiKey = emojiParts.join(':');
+        const emoji = featuredEmoji(guild, emojiKey || null);
+        const from = fromId ? guild.channels.cache.get(fromId) : null;
+        if (!base || !FEATURED_AGO[index] || !FEATURED_AGO[start] || !emoji || (fromId && !from)) {
+            await interaction.reply({ content: "This can't be changed any more, run /featured instead.", flags: MessageFlags.Ephemeral });
+            return;
+        }
+        // A /featured reply past its time (the bot restarted before the buttons were removed) goes back to
+        // the first step and ends. Daily posts aren't replies to a command, and keep their buttons for good.
+        const isReply = Boolean(interaction.message.interactionMetadata ?? interaction.message.interaction);
+        const ended = isReply && Date.now() - interaction.message.createdTimestamp >= PAGE_BUTTONS_MS;
+        const ago = parseAgo(FEATURED_AGO[ended ? start : index]);
+        // Fetching the message can take more than the 3 seconds Discord allows
+        await interaction.deferUpdate();
+        const { payload } = await featuredMessage(guild, emoji, emojiKey, base, ago, from,
+            interaction.channel ?? guild.channels.cache.get(interaction.channelId), { start, ended });
+        // A post from before cards (an embed) has its embed and text cleared as it becomes a card
+        const old = !interaction.message.flags?.has(MessageFlags.IsComponentsV2);
+        await interaction.editReply(old ? { ...payload, content: null, embeds: [] } : payload);
     }
 
     async function replyFeatured(interaction) {
@@ -1758,30 +1852,32 @@ module.exports = function setupLeaderboard(client, log, extraCommands = []) {
 
         const timezone = loadConfig().timezone;
         const today = zonedParts(Date.now(), timezone);
+        const from = interaction.options.getChannel('channel');
+        const postedIn = interaction.channel ?? guild.channels.cache.get(interaction.channelId);
         const dateText = interaction.options.getString('date');
-        let day;
-        let heading;
-        if (dateText) {
-            day = parseDay(dateText);
-            if (!day || dayKey(day) > dayKey(today)) {
-                await interaction.reply({ content: 'The date should be a day in the past, like 2024-03-15.', flags: MessageFlags.Ephemeral });
-                return;
-            }
-            heading = `Featured · ${dayLabel(day)}`;
-        } else {
+        if (!dateText) {
             const ago = parseAgo(interaction.options.getString('ago') ?? '1 year');
-            day = dateBefore(today, ago);
-            heading = `${ago.label} ago today · ${dayLabel(day)}`;
+            // Fetching the messages can take more than the 3 seconds Discord allows before a reply
+            await interaction.deferReply();
+            const emojiKey = interaction.options.getString('emoji') ? emoji.key : '';
+            const { payload, hasButtons } = await featuredMessage(guild, emoji, emojiKey, today, ago, from, postedIn);
+            await interaction.editReply(payload);
+            if (hasButtons) {
+                endFeaturedButtons(p => interaction.editReply(p), guild, emoji, emojiKey, today, ago, from, postedIn);
+            }
+            return;
         }
 
-        const from = interaction.options.getChannel('channel');
-        if (from) heading += ` · #${from.name}`;
-
-        // Fetching the messages can take more than the 3 seconds Discord allows before a reply
+        // An exact day has no buttons, since there's nothing to step through
+        const day = parseDay(dateText);
+        if (!day || dayKey(day) > dayKey(today)) {
+            await interaction.reply({ content: 'The date should be a day in the past, like 2024-03-15.', flags: MessageFlags.Ephemeral });
+            return;
+        }
+        const heading = `Featured · ${dayLabel(day)}` + (from ? ` · #${from.name}` : '');
         await interaction.deferReply();
-        const reply = await featuredReply(guild, emoji, day, heading,
-            interaction.channel ?? interaction.guild.channels.cache.get(interaction.channelId), from);
-        await interaction.editReply(reply ?? {
+        const card = await featuredReply(guild, emoji, day, heading, postedIn, from);
+        await interaction.editReply(card ? cardMessage(card) : {
             content: `Nothing got a ${emoji.display} on ${dayLabel(day)}${from ? ` in <#${from.id}>` : ''}.`, allowedMentions: { parse: [] }
         });
     }
@@ -1834,11 +1930,11 @@ module.exports = function setupLeaderboard(client, log, extraCommands = []) {
                     continue;
                 }
                 try {
-                    const day = dateBefore(now, entry.ago);
-                    const heading = `${entry.ago.label} ago today · ${dayLabel(day)}` + (from ? ` · #${from.name}` : '');
-                    const reply = await featuredReply(guild, emoji, day, heading, channel, from);
-                    if (reply) {
-                        await channel.send(reply);
+                    const emojiKey = entry.emoji ? emoji.key : '';
+                    const { found, day, payload } = await featuredMessage(guild, emoji, emojiKey, now, entry.ago, from || null, channel);
+                    if (found) {
+                        // Its buttons stay for good, unlike a /featured reply's
+                        await channel.send(payload);
                         log.info(`Featured post: posted ${emoji.name} from ${dayLabel(day)} in #${channel.name}`);
                     } else {
                         log.info(`Featured post: nothing got a ${emoji.name} on ${dayLabel(day)}, skipped`);
@@ -1940,6 +2036,14 @@ module.exports = function setupLeaderboard(client, log, extraCommands = []) {
                 await changePage(interaction);
             } catch (err) {
                 log.error(`/topmessages page change failed: ${err.message}`);
+            }
+            return;
+        }
+        if (interaction.isButton() && interaction.customId.startsWith('featured:')) {
+            try {
+                await pressFeatured(interaction);
+            } catch (err) {
+                log.error(`/featured button failed: ${err.message}`);
             }
             return;
         }
