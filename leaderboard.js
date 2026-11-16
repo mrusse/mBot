@@ -1731,7 +1731,8 @@ module.exports = function setupLeaderboard(client, log, extraCommands = []) {
             const card = new ContainerBuilder();
 
             // Who posted it and the heading, with their avatar on the right
-            const top = new TextDisplayBuilder().setContent(`**${name}**\n### [⭐ ${heading}](${message.url})`);
+            // Plain text, no link: in the daily post Discord showed a linked heading as raw markdown
+            const top = new TextDisplayBuilder().setContent(`**${name}**\n### ⭐ ${heading}`);
             const avatar = author?.displayAvatarURL({ size: 128 });
             if (avatar) {
                 card.addSectionComponents(new SectionBuilder().addTextDisplayComponents(top)
@@ -1743,7 +1744,8 @@ module.exports = function setupLeaderboard(client, log, extraCommands = []) {
             // A card's text is limited to 4000 characters in all, so long messages are cut shorter than that
             const images = [...message.attachments.values()].filter(a => a.contentType?.startsWith('image/'));
             const otherFiles = [...message.attachments.values()].filter(a => !images.includes(a));
-            const summary = `${emoji.display} **${row.total}** · <@${row.author_id}> · <#${row.channel_id}> · [Jump to message](${message.url})`;
+            // A bare message link shows as a channel chip (# channel › 💬) that jumps to the message
+            const summary = `${emoji.display} **${row.total}** · <@${row.author_id}> · ${message.url}`;
             const files = otherFiles.map(a => `📎 [${a.name}](${a.url})`).join('\n');
             const content = message.content.length > 3000 ? message.content.slice(0, 3000) + '…' : message.content;
             card.addTextDisplayComponents(new TextDisplayBuilder().setContent([content, files, summary].filter(Boolean).join('\n\n')));
