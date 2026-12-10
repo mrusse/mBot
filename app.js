@@ -3,6 +3,7 @@ require('dotenv').config();
 const { ChannelType, Client, Events, GatewayIntentBits, Partials } = require('discord.js');
 const setupLeaderboard = require('./leaderboard');
 const setupRed = require('./red');
+const setupLeague = require('./league');
 
 const ADDED_REACT = process.env.ADDED_REACT || String.fromCodePoint(0x2795);
 const DUPLICATE_REACT = process.env.DUPLICATE_REACT || String.fromCodePoint(0x267B);
@@ -29,7 +30,7 @@ const client = new Client({
     partials: [Partials.Message, Partials.Reaction, Partials.User]
 });
 
-setupLeaderboard(client, log, setupRed(client, log));
+setupLeaderboard(client, log, [...setupRed(client, log), ...setupLeague(client, log)]);
 
 const pending = new Map();
 const processed = new Set();
