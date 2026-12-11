@@ -78,14 +78,19 @@ const commands = [
                 .addChannelTypes(...CHANNEL_TYPES))
             .addIntegerOption(opt => opt
                 .setName('days')
-                .setDescription('How long the whole league lasts, in days (default: 30)')
+                .setDescription('How long a round lasts in days, from the first day of submissions to the last song (default: 21)')
                 .setMinValue(2)
                 .setMaxValue(120))
             .addIntegerOption(opt => opt
                 .setName('submit_days')
-                .setDescription('How many of those days people have to submit (default: 7)')
-                .setMinValue(1)
+                .setDescription('How many of those days are for submitting; they close on the last one (default: 7)')
+                .setMinValue(2)
                 .setMaxValue(60))
+            .addIntegerOption(opt => opt
+                .setName('gap_days')
+                .setDescription('Days between submissions closing and the first song, and the last song and next round (default: 1)')
+                .setMinValue(0)
+                .setMaxValue(7))
             .addStringOption(opt => opt
                 .setName('time')
                 .setDescription('Time of day songs are posted, like 10:00 or 18:30 (default: 10:00)'))
@@ -112,8 +117,13 @@ const commands = [
             .addIntegerOption(opt => opt
                 .setName('submit_days')
                 .setDescription('How many of those days are for submitting, while submissions are still open')
-                .setMinValue(1)
+                .setMinValue(2)
                 .setMaxValue(60))
+            .addIntegerOption(opt => opt
+                .setName('gap_days')
+                .setDescription('Days between submissions closing and the first song, and the last song and next round')
+                .setMinValue(0)
+                .setMaxValue(7))
             .addStringOption(opt => opt
                 .setName('time')
                 .setDescription('Time of day songs are posted, like 10:00 or 18:30'))
@@ -154,12 +164,13 @@ function openDatabase() {
             theme        TEXT,
             started_by   TEXT NOT NULL,
             started_at   INTEGER NOT NULL,
-            submit_until INTEGER NOT NULL,  -- ms; also when the first song is revealed
+            submit_until INTEGER NOT NULL,  -- ms; the first song comes gap_days later at post_minute, or right away with 0
             last_day     TEXT NOT NULL,     -- YYYY-MM-DD, the last day songs are revealed
             post_minute  INTEGER NOT NULL,  -- minutes after midnight
-            -- submitting, revealing, done (every song revealed) or ended (stopped early by an admin)
+            -- upcoming (the next round, waiting for its start time), submitting, revealing, done (every song
+            -- revealed) or ended (stopped early by an admin)
             status       TEXT NOT NULL
-            -- Added later, see below: repeat, round, days, submit_days, role_id
+            -- Added later, see below: repeat, round, days, submit_days, role_id, gap_days
         );
         CREATE TABLE IF NOT EXISTS submissions (
             league_id     INTEGER NOT NULL REFERENCES leagues (id),
@@ -186,7 +197,7 @@ function openDatabase() {
     // lengths it was started with, for the next round to copy. Added to databases made before this.
     const columns = db.prepare('PRAGMA table_info(leagues)').all().map(c => c.name);
     for (const [name, definition] of [['repeat', 'INTEGER NOT NULL DEFAULT 0'], ['round', 'INTEGER NOT NULL DEFAULT 1'],
-        ['days', 'INTEGER'], ['submit_days', 'INTEGER'], ['role_id', 'TEXT']]) {
+        ['days', 'INTEGER'], ['submit_days', 'INTEGER'], ['role_id', 'TEXT'], ['gap_days', 'INTEGER NOT NULL DEFAULT 0']]) {
         if (!columns.includes(name)) db.exec(`ALTER TABLE leagues ADD COLUMN ${name} ${definition}`);
     }
     // The channel each song went out in, since /league edit can move a league to another channel
@@ -196,13 +207,15 @@ function openDatabase() {
 
     const q = (sql) => db.prepare(sql);
     const statements = {
-        active: q(`SELECT * FROM leagues WHERE guild_id = ? AND status IN ('submitting', 'revealing') ORDER BY id DESC LIMIT 1`),
-        latestLeague: q(`SELECT * FROM leagues WHERE guild_id = ? ORDER BY id DESC LIMIT 1`),
-        allLeagues: q(`SELECT * FROM leagues WHERE guild_id = ? ORDER BY id DESC`),
-        allActive: q(`SELECT * FROM leagues WHERE status IN ('submitting', 'revealing')`),
+        active: q(`SELECT * FROM leagues WHERE guild_id = ? AND status IN ('upcoming', 'submitting', 'revealing') ORDER BY id DESC LIMIT 1`),
+        latestStarted: q(`SELECT * FROM leagues WHERE guild_id = ? AND status != 'upcoming' ORDER BY id DESC LIMIT 1`),
+        allStarted: q(`SELECT * FROM leagues WHERE guild_id = ? AND status != 'upcoming' ORDER BY id DESC`),
+        allActive: q(`SELECT * FROM leagues WHERE status IN ('upcoming', 'submitting', 'revealing')`),
         addLeague: q(`INSERT INTO leagues (guild_id, channel_id, name, theme, started_by, started_at, submit_until, last_day, post_minute,
-                          status, repeat, round, days, submit_days, role_id)
-                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitting', ?, ?, ?, ?, ?)`),
+                          status, repeat, round, days, submit_days, role_id, gap_days)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+        replan: q(`UPDATE leagues SET status = 'submitting', started_at = ?, submit_until = ?, last_day = ? WHERE id = ?`),
+        remove: q(`DELETE FROM leagues WHERE id = ?`),
         setStatus: q(`UPDATE leagues SET status = ? WHERE id = ?`),
         submission: q(`SELECT * FROM submissions WHERE league_id = ? AND user_id = ?`),
         sameTrack: q(`SELECT user_id FROM submissions WHERE league_id = ? AND track_id = ? AND user_id != ?`),
@@ -219,7 +232,7 @@ function openDatabase() {
         next: q(`SELECT reveal_at FROM submissions WHERE league_id = ? AND posted_id IS NULL ORDER BY reveal_order LIMIT 1`),
         posted: q(`UPDATE submissions SET posted_id = ?, posted_channel = ?, revealed_at = ? WHERE league_id = ? AND user_id = ?`),
         edit: q(`UPDATE leagues SET name = ?, theme = ?, channel_id = ?, submit_until = ?, last_day = ?, post_minute = ?, repeat = ?,
-                     role_id = ?, days = ?, submit_days = ? WHERE id = ?`),
+                     role_id = ?, days = ?, submit_days = ?, gap_days = ? WHERE id = ?`),
         unrevealed: q(`SELECT user_id FROM submissions WHERE league_id = ? AND posted_id IS NULL ORDER BY reveal_order`),
         latestRevealed: q(`SELECT s.* FROM submissions s JOIN leagues l ON l.id = s.league_id
                            WHERE l.guild_id = ? AND s.posted_id IS NOT NULL ORDER BY s.revealed_at DESC LIMIT 1`),
@@ -233,6 +246,8 @@ function openDatabase() {
 const ts = (ms, style) => `<t:${Math.floor(ms / 1000)}:${style}>`;
 const addDays = (day, n) => dateBefore(day, { amount: -n, unit: 'day' });
 const atMinute = (day, minute, timezone) => startOfDay(day, timezone) + minute * 60_000;
+const daysBetween = (a, b) => Math.round((Date.UTC(b.year, b.month - 1, b.day) - Date.UTC(a.year, a.month - 1, a.day)) / 86_400_000);
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 function parseTime(text) {
     const match = String(text ?? '10:00').trim().match(/^(\d{1,2}):(\d{2})$/);
@@ -240,13 +255,31 @@ function parseTime(text) {
     return Number(match[1]) * 60 + Number(match[2]);
 }
 
-// When each of `count` songs is revealed, in order: the first when submissions close, the last on the last
-// day, and the rest spread evenly between. With more songs than days, some days get several: the first at
-// the usual time and the others a few hours apart after it.
-function revealTimes(league, count, timezone) {
-    const lastDay = parseDay(league.last_day);
+// The dates of a round whose first day is `startDay`: submissions close at the post time on the last of
+// the submission days, the songs start `gap` days after that, and the last one comes on the last day.
+// With the defaults, a round started on a Monday closes on Sunday, reveals from the next Monday to the
+// Sunday two weeks later, and the next round starts the Monday after that.
+function plan(startDay, { days, submitDays, postMinute }, timezone) {
+    return {
+        submitUntil: atMinute(addDays(startDay, submitDays - 1), postMinute, timezone),
+        lastDay: addDays(startDay, days - 1)
+    };
+}
+// The day of the first song: `gap` days after submissions close
+const firstDay = (league, timezone) => addDays(zonedParts(league.submit_until, timezone), league.gap_days ?? 0);
+// When the first song comes: at the post time, or right when submissions close with no gap
+const firstReveal = (league, timezone) => league.gap_days
+    ? atMinute(firstDay(league, timezone), league.post_minute, timezone) : league.submit_until;
+
+// When each of `count` songs is revealed, in order: the first at `first`, the last on the last day, and the
+// rest spread evenly between. With more songs than days, some days get several: the first at the usual
+// time and the others a few hours apart after it.
+function revealTimes({ first, last_day, post_minute }, count, timezone) {
+    const league = { post_minute };
+    const lastDay = parseDay(last_day);
     const days = [];
-    for (let d = zonedParts(league.submit_until, timezone); dayKey(d) <= dayKey(lastDay); d = addDays(d, 1)) days.push(d);
+    for (let d = zonedParts(first, timezone); dayKey(d) <= dayKey(lastDay); d = addDays(d, 1)) days.push(d);
+    if (!days.length) days.push(zonedParts(first, timezone)); // already past the last day, after downtime
     const times = [];
     if (count <= days.length) {
         for (let i = 0; i < count; i++) {
@@ -261,8 +294,8 @@ function revealTimes(league, count, timezone) {
             for (let j = 0; j < today; j++) times.push(atMinute(d, league.post_minute + j * gap, timezone));
         });
     }
-    // Exactly when submissions close, which isn't necessarily on a whole minute
-    times[0] = league.submit_until;
+    // Exactly at `first`, which isn't necessarily on a whole minute
+    times[0] = first;
     return times;
 }
 
@@ -384,6 +417,9 @@ module.exports = function setupLeague(client, log) {
     async function recommend(interaction) {
         const league = store.active.get(interaction.guildId);
         if (!league) return ephemeral(interaction, "There's no recommendation league running right now.");
+        if (league.status === 'upcoming') {
+            return ephemeral(interaction, `${leagueTitle(league)} starts ${ts(league.started_at, 'R')}, you can submit then.`);
+        }
         if (league.status !== 'submitting' || Date.now() >= league.submit_until) {
             return ephemeral(interaction, `Submissions for ${leagueTitle(league)} have closed.`);
         }
@@ -438,9 +474,13 @@ module.exports = function setupLeague(client, log) {
         const existing = store.active.get(interaction.guildId);
         if (existing) return ephemeral(interaction, `${leagueTitle(existing)} is still running. End it with \`/league end\` first.`);
 
-        const days = interaction.options.getInteger('days') ?? 30;
+        const days = interaction.options.getInteger('days') ?? 21;
         const submitDays = interaction.options.getInteger('submit_days') ?? 7;
-        if (submitDays >= days) return ephemeral(interaction, '`submit_days` has to be fewer than `days`, so there are days left to reveal the songs.');
+        const gap = interaction.options.getInteger('gap_days') ?? 1;
+        if (submitDays + gap > days) {
+            return ephemeral(interaction, `With ${plural(submitDays, 'day')} to submit and ${plural(gap, 'gap day')}, \`days\` has to be at least `
+                + `${submitDays + gap}, so there's a day left to reveal songs.`);
+        }
         const postMinute = parseTime(interaction.options.getString('time') ?? '10:00');
         if (postMinute === null) return ephemeral(interaction, 'The time should be like 10:00 or 18:30.');
 
@@ -457,7 +497,7 @@ module.exports = function setupLeague(client, log) {
             guildId: interaction.guildId, channel, startedBy: interaction.user.id,
             name: interaction.options.getString('name').trim(),
             theme: interaction.options.getString('theme')?.trim() || null,
-            days, submitDays, postMinute, repeat: interaction.options.getBoolean('repeat') ?? true, round: 1, roleId: role?.id ?? null
+            days, submitDays, gap, postMinute, repeat: interaction.options.getBoolean('repeat') ?? true, round: 1, roleId: role?.id ?? null
         });
         log.info(`League: started by ${interaction.user.username}` + (role ? `, pinging @${role.name}` : ''));
         return ephemeral(interaction, `Started ${leagueTitle(league)} in ${channel}.`
@@ -472,14 +512,13 @@ module.exports = function setupLeague(client, log) {
             + "permission, so its pings won't notify anyone. A server admin can fix either.";
     }
 
-    const daysBetween = (a, b) => Math.round((Date.UTC(b.year, b.month - 1, b.day) - Date.UTC(a.year, a.month - 1, a.day)) / 86_400_000);
-
     // Changes a running league. Days are counted from the day it started, like /league start. While songs
     // are being revealed, a new length or time re-spreads the songs still to come, from the next post time.
+    // A round that hasn't started yet (waiting after the last one) can be edited too.
     async function edit(interaction) {
         if (!isAdmin(interaction.user)) return ephemeral(interaction, 'Only league admins can edit a league.');
         const o = interaction.options;
-        const given = ['name', 'theme', 'channel', 'days', 'submit_days', 'time', 'repeat', 'role', 'remove_role']
+        const given = ['name', 'theme', 'channel', 'days', 'submit_days', 'gap_days', 'time', 'repeat', 'role', 'remove_role']
             .filter(k => o.get(k) !== null);
         if (!given.length) return ephemeral(interaction, 'Give at least one setting to change.');
 
@@ -492,27 +531,33 @@ module.exports = function setupLeague(client, log) {
         const now = Date.now();
         const startDay = zonedParts(league.started_at, timezone);
         const today = zonedParts(now, timezone);
-        const submitting = league.status === 'submitting';
+        const upcoming = league.status === 'upcoming';
+        const submitting = upcoming || league.status === 'submitting';
         // Leagues from before the lengths were saved work them out from their dates
-        const oldDays = league.days ?? daysBetween(startDay, parseDay(league.last_day)) + 1;
-        const oldSubmitDays = league.submit_days ?? daysBetween(startDay, zonedParts(league.submit_until, timezone));
-        const days = o.getInteger('days') ?? oldDays;
-        const submitDays = o.getInteger('submit_days') ?? oldSubmitDays;
+        const days = o.getInteger('days') ?? league.days ?? daysBetween(startDay, parseDay(league.last_day)) + 1;
+        const submitDays = o.getInteger('submit_days') ?? league.submit_days ?? daysBetween(startDay, zonedParts(league.submit_until, timezone)) + 1;
+        const gap = o.getInteger('gap_days') ?? league.gap_days ?? 0;
         const postMinute = o.getString('time') !== null ? parseTime(o.getString('time')) : league.post_minute;
         if (postMinute === null) return ephemeral(interaction, 'The time should be like 10:00 or 18:30.');
         if (!submitting && o.getInteger('submit_days') !== null) {
             return ephemeral(interaction, 'Submissions have already closed, so `submit_days` can\'t change.');
         }
-        if (submitDays >= days) return ephemeral(interaction, '`submit_days` has to be fewer than `days`, so there are days left to reveal the songs.');
 
         const lastDay = addDays(startDay, days - 1);
         let submitUntil = league.submit_until;
         let nextPost = null;
         if (submitting) {
-            submitUntil = atMinute(addDays(startDay, submitDays), postMinute, timezone);
-            if (submitUntil <= now) {
-                return ephemeral(interaction, `That would close submissions ${ts(submitUntil, 'R')}, which has already passed. `
-                    + 'Use `/league advance` to close them now.');
+            if (o.getInteger('submit_days') !== null || o.getString('time') !== null) {
+                submitUntil = plan(startDay, { days, submitDays, postMinute }, timezone).submitUntil;
+                if (!upcoming && submitUntil <= now) {
+                    return ephemeral(interaction, `That would close submissions ${ts(submitUntil, 'R')}, which has already passed. `
+                        + 'Use `/league advance` to close them now.');
+                }
+            }
+            const first = addDays(zonedParts(submitUntil, timezone), gap);
+            if (dayKey(first) > dayKey(lastDay)) {
+                return ephemeral(interaction, `Then the first song would come ${dayLabel(first)}, after the last day, ${dayLabel(lastDay)}. `
+                    + 'Give it more `days`, or fewer `submit_days` or `gap_days`.');
             }
         } else if (o.getInteger('days') !== null || o.getString('time') !== null) {
             // The songs still to come start at the next post time
@@ -523,6 +568,8 @@ module.exports = function setupLeague(client, log) {
                     + `${ts(nextPost, 'f')}. Give it more days.`);
             }
         }
+        // A round that's waiting to start moves with a new time of day
+        const startedAt = upcoming ? atMinute(startDay, postMinute, timezone) : league.started_at;
 
         let channel = interaction.guild.channels.cache.get(league.channel_id);
         if (o.getChannel('channel')) {
@@ -540,10 +587,11 @@ module.exports = function setupLeague(client, log) {
         store.db.exec('BEGIN');
         try {
             store.edit.run(o.getString('name')?.trim() || league.name, theme, channel?.id ?? league.channel_id, submitUntil, dayKey(lastDay),
-                postMinute, (o.getBoolean('repeat') ?? Boolean(league.repeat)) ? 1 : 0, roleId, days, submitDays, league.id);
+                postMinute, (o.getBoolean('repeat') ?? Boolean(league.repeat)) ? 1 : 0, roleId, days, submitDays, gap, league.id);
+            if (upcoming) store.db.prepare('UPDATE leagues SET started_at = ? WHERE id = ?').run(startedAt, league.id);
             if (nextPost) {
                 const remaining = store.unrevealed.all(league.id);
-                const times = revealTimes({ submit_until: nextPost, last_day: dayKey(lastDay), post_minute: postMinute }, remaining.length, timezone);
+                const times = revealTimes({ first: nextPost, last_day: dayKey(lastDay), post_minute: postMinute }, remaining.length, timezone);
                 remaining.forEach((s, i) => store.db.prepare('UPDATE submissions SET reveal_at = ? WHERE league_id = ? AND user_id = ?')
                     .run(times[i], league.id, s.user_id));
             }
@@ -555,15 +603,17 @@ module.exports = function setupLeague(client, log) {
         const edited = store.league.get(league.id);
         log.info(`League: ${interaction.user.username} edited "${leagueName(edited)}": ${given.join(', ')}`);
 
-        // Tell everyone when the dates move, or where the league went
+        // Tell everyone when the dates move, or where the league went. A round that hasn't started has
+        // nothing to tell yet.
         const notes = [];
-        if (submitting && (submitUntil !== league.submit_until || dayKey(lastDay) !== league.last_day)) {
-            notes.push(`Submissions now close ${ts(submitUntil, 'f')} (${ts(submitUntil, 'R')}), and songs are revealed until ${dayLabel(lastDay)}.`);
+        if (league.status === 'submitting' && (submitUntil !== league.submit_until || dayKey(lastDay) !== league.last_day || gap !== league.gap_days)) {
+            notes.push(`Submissions now close ${ts(submitUntil, 'f')} (${ts(submitUntil, 'R')}), and songs are revealed `
+                + `from ${ts(firstReveal(edited, timezone), 'F')} until ${dayLabel(lastDay)}.`);
         } else if (nextPost) {
             const left = store.unrevealed.all(league.id).length;
             if (left) notes.push(`The ${left === 1 ? 'last song is' : `other ${left} songs are`} now revealed until ${dayLabel(lastDay)}, the next one ${ts(nextPost, 'R')}.`);
         }
-        if (channel && channel.id !== league.channel_id) notes.push('The league is posted in this channel from now on.');
+        if (!upcoming && channel && channel.id !== league.channel_id) notes.push('The league is posted in this channel from now on.');
         if (notes.length && channel) {
             await channel.send(asMessage(new ContainerBuilder().setAccentColor(ACCENT_COLOUR).addTextDisplayComponents(
                 text(`### 📅 ${escapeMarkdown(leagueName(edited))} has changed\n${notes.join('\n')}`)))).catch(err => log.error(`League: couldn't post the change: ${err.message}`));
@@ -573,49 +623,87 @@ module.exports = function setupLeague(client, log) {
             `**${escapeMarkdown(leagueName(edited))}**` + (edited.theme ? ` · *${escapeMarkdown(edited.theme)}*` : ''),
             `Posted in <#${edited.channel_id}> at ${String(Math.floor(postMinute / 60)).padStart(2, '0')}:${String(postMinute % 60).padStart(2, '0')}`
                 + (edited.role_id ? `, pinging <@&${edited.role_id}>` : ', no role pinged'),
-            submitting ? `Submissions close ${ts(submitUntil, 'f')}` : 'Submissions are closed',
-            `Last day ${dayLabel(lastDay)} (${days} days in all)` + (edited.repeat ? ', then the next round starts' : '')
+            ...(upcoming ? [`Starts ${ts(startedAt, 'F')}`] : []),
+            submitting ? `Submissions close ${ts(submitUntil, 'F')}` : 'Submissions are closed',
+            gap ? `Songs start ${plural(gap, 'day')} after submissions close` : 'Songs start as soon as submissions close',
+            `Last day ${dayLabel(lastDay)} (${days} days in all)`
+                + (edited.repeat ? `, then the next round starts ${gap ? `${plural(gap, 'day')} later` : 'right away'}` : '')
         ];
         return ephemeral(interaction, `Updated. The league is now:\n${settings.join('\n')}`
             + (role ? pingWarning(role, channel ?? interaction.channel) : ''));
     }
 
-    // A new league, or the next round of a repeating one, starting today, and its announcement
-    async function createLeague({ guildId, channel, startedBy, name, theme, days, submitDays, postMinute, repeat, round, roleId }) {
+    // A new league, or the next round of a repeating one. It starts now, or with `startAt` it waits until
+    // then (the next round, after the gap) and is announced when it starts.
+    async function createLeague({ guildId, channel, startedBy, name, theme, days, submitDays, gap, postMinute, repeat, round, roleId, startAt = null }) {
         const { timezone } = readConfig();
-        const today = zonedParts(Date.now(), timezone);
-        const submitUntil = atMinute(addDays(today, submitDays), postMinute, timezone);
-        const lastDay = addDays(today, days - 1);
-        const { lastInsertRowid } = store.addLeague.run(guildId, channel.id, name, theme, startedBy, Date.now(), submitUntil,
-            dayKey(lastDay), postMinute, repeat ? 1 : 0, round, days, submitDays, roleId ?? null);
+        const startedAt = startAt ?? Date.now();
+        const { submitUntil, lastDay } = plan(zonedParts(startedAt, timezone), { days, submitDays, postMinute }, timezone);
+        const { lastInsertRowid } = store.addLeague.run(guildId, channel.id, name, theme, startedBy, startedAt, submitUntil,
+            dayKey(lastDay), postMinute, startAt ? 'upcoming' : 'submitting', repeat ? 1 : 0, round, days, submitDays, roleId ?? null, gap);
         const league = store.league.get(Number(lastInsertRowid));
-        log.info(`League: "${leagueName(league)}" is open in #${channel.name}, submissions until `
-            + `${new Date(submitUntil).toISOString()}, last day ${dayKey(lastDay)}`);
+        if (startAt) {
+            log.info(`League: "${leagueName(league)}" starts ${new Date(startAt).toISOString()}`);
+            return league;
+        }
+        await announce(league, channel, timezone);
+        return league;
+    }
 
+    // A round that was waiting starts. If it's late enough that submissions would already be closed (the
+    // bot was down), or an admin starts it early with /league advance, its dates count from today instead.
+    async function startRound(league, channel, timezone, { now = false } = {}) {
+        if (now || league.submit_until <= Date.now()) {
+            const { submitUntil, lastDay } = plan(zonedParts(Date.now(), timezone),
+                { days: league.days, submitDays: league.submit_days, postMinute: league.post_minute }, timezone);
+            store.replan.run(Date.now(), submitUntil, dayKey(lastDay), league.id);
+        } else {
+            store.replan.run(league.started_at, league.submit_until, league.last_day, league.id);
+        }
+        await announce(store.league.get(league.id), channel, timezone);
+    }
+
+    async function announce(league, channel, timezone) {
+        const lastDay = parseDay(league.last_day);
+        log.info(`League: "${leagueName(league)}" is open in #${channel.name}, submissions until `
+            + `${new Date(league.submit_until).toISOString()}, last day ${league.last_day}`);
+        const next = league.gap_days
+            ? ` The next round starts ${ts(atMinute(addDays(lastDay, league.gap_days), league.post_minute, timezone), 'D')}.`
+            : ' Then the next round starts.';
         const announcement = new ContainerBuilder().setAccentColor(ACCENT_COLOUR).addTextDisplayComponents(text(
             `## 🎧 ${escapeMarkdown(leagueName(league))} has started!\n`
-            + (theme ? `**Theme:** ${escapeMarkdown(theme)}\n` : '')
+            + (league.theme ? `**Theme:** ${escapeMarkdown(league.theme)}\n` : '')
             + `\nPick **one song** to recommend to everyone with \`/recommend\`, and add a message saying why. `
             + `Nobody sees your pick until it's revealed, and you can change it until submissions close `
-            + `${ts(submitUntil, 'f')} (${ts(submitUntil, 'R')}).\n\n`
-            + `After that the songs are revealed here one at a time, spread out until ${dayLabel(lastDay)}.`
-            + (repeat ? ' Then the next round starts.' : '')));
+            + `${ts(league.submit_until, 'F')} (${ts(league.submit_until, 'R')}).\n\n`
+            + (league.gap_days
+                ? `After that the songs are revealed here one at a time, from ${ts(firstReveal(league, timezone), 'D')} until ${dayLabel(lastDay)}.`
+                : `After that the songs are revealed here one at a time, spread out until ${dayLabel(lastDay)}.`)
+            + (league.repeat ? next : '')));
         try {
             await channel.send(asMessage(announcement, 0, league.role_id));
         } catch (err) {
             log.error(`League: couldn't post the announcement: ${err.message}`);
         }
-        return league;
     }
 
     async function end(interaction) {
         if (!isAdmin(interaction.user)) return ephemeral(interaction, 'Only league admins can end a league.');
         const league = store.active.get(interaction.guildId);
         if (!league) return ephemeral(interaction, "There's no league running.");
+        const channel = interaction.guild.channels.cache.get(league.channel_id);
+        if (league.status === 'upcoming') {
+            // The next round never started, so it goes away rather than being listed as ended
+            store.remove.run(league.id);
+            log.info(`League: "${league.name}" ended by ${interaction.user.username} before round ${league.round}`);
+            await channel?.send(asMessage(new ContainerBuilder().setAccentColor(ACCENT_COLOUR).addTextDisplayComponents(
+                text(`## 🎧 ${escapeMarkdown(league.name)} has ended
+There won't be any more rounds.`)), 0, league.role_id)).catch(() => {});
+            return ephemeral(interaction, `Ended **${escapeMarkdown(league.name)}**, round ${league.round} won't start.`);
+        }
         store.setStatus.run('ended', league.id);
         log.info(`League: "${league.name}" ended early by ${interaction.user.username}`);
         const { revealed, n } = store.count.get(league.id);
-        const channel = interaction.guild.channels.cache.get(league.channel_id);
         await channel?.send(asMessage(new ContainerBuilder().setAccentColor(ACCENT_COLOUR).addTextDisplayComponents(
             text(`## 🎧 ${escapeMarkdown(leagueName(league))} has ended` + (n ? `\n${revealed} of ${n} songs were revealed.` : '')
                 + (league.repeat ? `\nThere won't be any more rounds.` : ''))), 0, league.role_id)).catch(() => {});
@@ -627,8 +715,13 @@ module.exports = function setupLeague(client, log) {
         if (!league) return ephemeral(interaction, "There's no recommendation league running right now.");
         const { n, revealed } = store.count.get(league.id);
         const lines = [leagueTitle(league), `Songs are posted in <#${league.channel_id}>.`];
-        if (league.status === 'submitting') {
-            lines.push(`Submissions close ${ts(league.submit_until, 'f')} (${ts(league.submit_until, 'R')}). `
+        const { timezone } = readConfig();
+        if (league.status === 'upcoming') {
+            lines.push(`This round starts ${ts(league.started_at, 'F')} (${ts(league.started_at, 'R')}), `
+                + `and submissions close ${ts(league.submit_until, 'F')}.`);
+        } else if (league.status === 'submitting') {
+            lines.push(`Submissions close ${ts(league.submit_until, 'F')} (${ts(league.submit_until, 'R')}), `
+                + `and the first song comes ${ts(firstReveal(league, timezone), 'F')}. `
                 + `${n} ${n === 1 ? 'person has' : 'people have'} submitted so far.`);
             const mine = store.submission.get(league.id, interaction.user.id);
             lines.push(mine
@@ -638,7 +731,11 @@ module.exports = function setupLeague(client, log) {
             const next = store.next.get(league.id)?.reveal_at;
             lines.push(`${revealed} of ${n} songs revealed` + (next ? `, next one ${ts(next, 'R')}.` : '.'));
         }
-        if (league.repeat) lines.push('A new round starts when this one finishes.');
+        if (league.repeat && league.status !== 'upcoming') {
+            lines.push(league.gap_days
+                ? `The next round starts ${ts(atMinute(addDays(parseDay(league.last_day), league.gap_days), league.post_minute, timezone), 'F')}.`
+                : 'A new round starts when this one finishes.');
+        }
         return ephemeral(interaction, lines.join('\n'));
     }
 
@@ -664,9 +761,9 @@ module.exports = function setupLeague(client, log) {
         let league;
         if (chosen) {
             league = store.league.get(Number(chosen));
-            if (league?.guild_id !== interaction.guildId) return ephemeral(interaction, 'Pick a league from the list as you type.');
+            if (league?.guild_id !== interaction.guildId || league.status === 'upcoming') return ephemeral(interaction, 'Pick a league from the list as you type.');
         } else {
-            league = store.active.get(interaction.guildId) ?? store.latestLeague.get(interaction.guildId);
+            league = store.latestStarted.get(interaction.guildId);
         }
         // Songs that were never revealed (a league ended early, or still to come) stay hidden
         const revealed = league ? store.all.all(league.id).filter(s => s.posted_id) : [];
@@ -688,7 +785,7 @@ module.exports = function setupLeague(client, log) {
         const typed = interaction.options.getFocused().trim().toLowerCase();
         const { timezone } = readConfig();
         const statusLabel = { submitting: 'taking submissions', revealing: 'revealing', done: 'finished', ended: 'ended early' };
-        const choices = store.allLeagues.all(interaction.guildId)
+        const choices = store.allStarted.all(interaction.guildId)
             .map(l => {
                 const started = zonedParts(l.started_at, timezone);
                 const month = new Date(Date.UTC(started.year, started.month - 1, 1)).toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', year: 'numeric' });
@@ -721,7 +818,8 @@ module.exports = function setupLeague(client, log) {
                 0, league.role_id));
             return;
         }
-        const times = revealTimes(league, songs.length, timezone);
+        const first = firstReveal(league, timezone);
+        const times = revealTimes({ first, last_day: league.last_day, post_minute: league.post_minute }, songs.length, timezone);
         store.db.exec('BEGIN');
         try {
             songs.forEach((s, i) => store.schedule.run(i + 1, times[i], league.id, s.user_id));
@@ -732,14 +830,15 @@ module.exports = function setupLeague(client, log) {
             throw err;
         }
         log.info(`League: "${league.name}" closed with ${songs.length} songs, revealed until ${league.last_day}`);
-        const days = (startOfDay(parseDay(league.last_day), timezone) - startOfDay(zonedParts(league.submit_until, timezone), timezone)) / 86_400_000 + 1;
+        const days = Math.max(1, daysBetween(zonedParts(first, timezone), parseDay(league.last_day)) + 1);
         const every = days / songs.length;
         const pace = every >= 1.5 ? `about one every ${Math.round(every)} days`
             : every >= 1 ? 'one a day' : `about ${Math.ceil(1 / every)} a day`;
         await channel.send(asMessage(new ContainerBuilder().setAccentColor(ACCENT_COLOUR).addTextDisplayComponents(text(
             `## 🎧 Submissions for ${escapeMarkdown(leagueName(league))} are closed\n`
             + `${songs.length} ${songs.length === 1 ? 'song was' : 'songs were'} recommended. They'll be revealed here ${pace}, `
-            + `in a random order, until ${dayLabel(parseDay(league.last_day))}. Here's the first one!`))));
+            + `in a random order, until ${dayLabel(parseDay(league.last_day))}. `
+            + (first > Date.now() ? `The first one comes ${ts(first, 'F')} (${ts(first, 'R')}).` : "Here's the first one!")))));
     }
 
     async function reveal(league, s, channel) {
@@ -751,21 +850,28 @@ module.exports = function setupLeague(client, log) {
         log.info(`League: revealed ${s.reveal_order}/${n} of "${league.name}"`);
     }
 
-    async function finish(league, channel) {
+    async function finish(league, channel, timezone) {
         store.setStatus.run('done', league.id);
         const songs = store.all.all(league.id);
         log.info(`League: "${leagueName(league)}" is over`);
-        // A failed post doesn't stop the next round from starting
-        await channel.send(asMessage(new ContainerBuilder().setAccentColor(ACCENT_COLOUR).addTextDisplayComponents(
-            text(`## 🏁 That's a wrap on ${escapeMarkdown(leagueName(league))}!\nHere are all ${songs.length} recommendations:`),
-            text(songList(league, songs))), 0, league.role_id)).catch(err => log.error(`League: couldn't post the wrap-up: ${err.message}`));
+        // The next round, with the same settings, `gap_days` after the last day (or right away with no gap).
+        // Leagues from before rounds existed don't have their lengths.
+        const repeating = league.repeat && league.days && league.submit_days;
+        const startAt = repeating && league.gap_days
+            ? atMinute(addDays(parseDay(league.last_day), league.gap_days), league.post_minute, timezone) : null;
 
-        // The next round, with the same settings. Leagues from before rounds existed don't have their lengths.
-        if (league.repeat && league.days && league.submit_days) {
+        // A failed post doesn't stop the next round from starting
+        const wrap = new ContainerBuilder().setAccentColor(ACCENT_COLOUR).addTextDisplayComponents(
+            text(`## 🏁 That's a wrap on ${escapeMarkdown(leagueName(league))}!\nHere are all ${songs.length} recommendations:`),
+            text(songList(league, songs)));
+        if (startAt && startAt > Date.now()) wrap.addTextDisplayComponents(text(`-# Round ${league.round + 1} starts ${ts(startAt, 'F')} (${ts(startAt, 'R')})`));
+        await channel.send(asMessage(wrap, 0, league.role_id)).catch(err => log.error(`League: couldn't post the wrap-up: ${err.message}`));
+
+        if (repeating) {
             await createLeague({
                 guildId: league.guild_id, channel, startedBy: league.started_by, name: league.name, theme: league.theme,
-                days: league.days, submitDays: league.submit_days, postMinute: league.post_minute, repeat: true, round: league.round + 1,
-                roleId: league.role_id
+                days: league.days, submitDays: league.submit_days, gap: league.gap_days ?? 0, postMinute: league.post_minute,
+                repeat: true, round: league.round + 1, roleId: league.role_id, startAt
             });
         }
     }
@@ -781,6 +887,10 @@ module.exports = function setupLeague(client, log) {
                 continue;
             }
             try {
+                if (league.status === 'upcoming') {
+                    if (Date.now() >= league.started_at) await startRound(league, channel, timezone);
+                    continue;
+                }
                 if (league.status === 'submitting' && Date.now() >= league.submit_until) {
                     await closeSubmissions(league, channel, timezone);
                     league.status = store.league.get(league.id).status;
@@ -790,7 +900,7 @@ module.exports = function setupLeague(client, log) {
                 const due = store.due.get(league.id, Date.now());
                 if (due) await reveal(league, due, channel);
                 const { n, revealed } = store.count.get(league.id);
-                if (revealed === n) await finish(league, channel);
+                if (revealed === n) await finish(league, channel, timezone);
             } catch (err) {
                 warnOnce(`League: posting for "${league.name}" failed: ${err.message}`);
             }
@@ -807,8 +917,9 @@ module.exports = function setupLeague(client, log) {
         setInterval(() => { runTick().catch(err => log.error(`League check failed: ${err.message}`)); }, CHECK_MS).unref();
     });
 
-    // Does the next timed step now: closes submissions, or reveals the next song (and after the last one,
-    // the wrap-up and next round follow). Handy for closing early once everyone has picked, and for testing.
+    // Does the next timed step now: starts a round that's waiting, closes submissions, or reveals the next
+    // song (and after the last one, the wrap-up and next round follow). Handy for closing early once
+    // everyone has picked, and for testing.
     async function advance(interaction) {
         if (!isAdmin(interaction.user)) return ephemeral(interaction, 'Only league admins can do that.');
         const league = store.active.get(interaction.guildId);
@@ -817,9 +928,14 @@ module.exports = function setupLeague(client, log) {
         await running; // let a check that's already posting finish first
         const now = Date.now();
         let done;
-        if (league.status === 'submitting') {
+        if (league.status === 'upcoming') {
+            const channel = interaction.guild.channels.cache.get(league.channel_id);
+            if (!channel) return ephemeral(interaction, "The league's channel is gone.");
+            await startRound(league, channel, readConfig().timezone, { now: true });
+            return ephemeral(interaction, `Started round ${league.round}, its dates now count from today.`);
+        } else if (league.status === 'submitting') {
             store.db.prepare('UPDATE leagues SET submit_until = ? WHERE id = ?').run(now, league.id);
-            done = 'Closed submissions';
+            done = 'Closed submissions' + (league.gap_days ? '. The first song waits for its day, use this again to post it now' : '');
         } else {
             const next = store.db.prepare(`SELECT user_id, reveal_order FROM submissions WHERE league_id = ? AND posted_id IS NULL
                 ORDER BY reveal_order LIMIT 1`).get(league.id);
